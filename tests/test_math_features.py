@@ -4,6 +4,7 @@ import numpy as np
 
 from signal_math.pipeline import (
     TARGET_RATE,
+    _active_duration,
     _dmd_features,
     _spectral_features,
     prepare,
@@ -87,6 +88,33 @@ class TestFeatures(unittest.TestCase):
         with self.assertRaises(ValueError):
             prepare(pcm, self.rate)
 
+    def test_exactly_three_seconds_of_continuous_audio(self):
+        t = np.arange(3 * self.rate) / self.rate
+        pcm = np.sin(2 * np.pi * 220 * t)
+
+        self.assertAlmostEqual(
+            _active_duration(pcm), 3.0, places=12
+        )
+        prepared = prepare(pcm, self.rate)
+
+        self.assertGreaterEqual(len(prepared), 3 * self.rate - 10)
+        self.assertTrue(np.isfinite(prepared).all())
+
+    def test_variation_is_rechecked_after_trimming(self):
+        pcm = np.full(4 * self.rate, 0.005)
+        pcm[0] = 1.0
+
+        with self.assertRaisesRegex(ValueError, "constant|variation"):
+            prepare(pcm, self.rate)
+
+    def test_variation_is_rechecked_after_truncation(self):
+        pcm = np.full(6 * self.rate, 0.1)
+        t = np.arange(self.rate) / self.rate
+        pcm[5 * self.rate:] += 0.5 * np.sin(2 * np.pi * 220 * t)
+
+        with self.assertRaisesRegex(ValueError, "constant|variation"):
+            prepare(pcm, self.rate)
+
     def test_known_frequency_250_hz(self):
         pcm = np.sin(2 * np.pi * 250 * self.t)
         x = prepare(pcm, self.rate)
@@ -115,6 +143,30 @@ class TestFeatures(unittest.TestCase):
         self.assertEqual(first.shape, (32,))
         self.assertTrue(np.isfinite(first).all())
         np.testing.assert_allclose(first, second)
+
+    def test_dmd_eigenvalue_features_stable_across_phases(self):
+        t = np.arange(5 * self.rate) / self.rate
+        reference = _dmd_features(np.sin(2 * np.pi * 220 * t))
+
+        for phase in (0.3, 0.8, 1.4, 2.1, 2.9):
+            with self.subTest(phase=phase):
+                shifted = np.sin(2 * np.pi * 220 * t + phase)
+                actual = _dmd_features(shifted)
+                np.testing.assert_allclose(
+                    actual, reference, rtol=1e-7, atol=1e-7
+                )
+
+    def test_dmd_numerical_rank_stable_for_phase_aligned_signal(self):
+        t = np.arange(5 * self.rate) / self.rate
+        reference = _dmd_features(np.sin(2 * np.pi * 1000 * t))
+
+        for phase in (0.3, 0.8, 1.4, 2.1, 2.9):
+            with self.subTest(phase=phase):
+                shifted = np.sin(2 * np.pi * 1000 * t + phase)
+                actual = _dmd_features(shifted)
+                np.testing.assert_allclose(
+                    actual, reference, rtol=1e-6, atol=1e-6
+                )
 
 
 if __name__ == "__main__":
