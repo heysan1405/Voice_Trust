@@ -1,8 +1,9 @@
-
 """Tests for the VoiceTrust decision policy."""
 
-import unittest
 import math
+import unittest
+
+import numpy as np
 
 from signal_math.policy import decide
 from contracts import Result
@@ -92,6 +93,37 @@ class TestDecisionPolicy(unittest.TestCase):
 
     def test_boolean_threshold_rejected(self):
         result = decide(0.90, True, "clear", "test-model")
+
+        self.assertEqual(result.status, "unverified")
+
+    def test_numpy_float32_score(self):
+        result = decide(np.float32(0.85), np.float32(0.80),
+                        "clear", "test-model")
+
+        self.assertEqual(result.status, "match")
+        self.assertIs(type(result.score), float)
+
+    def test_numpy_float64_score(self):
+        result = decide(np.float64(0.60), np.float64(0.80),
+                        "clear", "test-model")
+
+        self.assertEqual(result.status, "no_match")
+        self.assertIs(type(result.score), float)
+
+    def test_numpy_integer_score(self):
+        result = decide(np.int64(1), np.float64(0.80),
+                        "clear", "test-model")
+
+        self.assertEqual(result.status, "match")
+        self.assertIs(type(result.score), float)
+
+    def test_numpy_boolean_score_rejected(self):
+        result = decide(np.bool_(True), 0.80, "clear", "test-model")
+
+        self.assertEqual(result.status, "unverified")
+
+    def test_numpy_boolean_threshold_rejected(self):
+        result = decide(0.90, np.bool_(True), "clear", "test-model")
 
         self.assertEqual(result.status, "unverified")
 

@@ -3,7 +3,23 @@
 
 import math
 
+import numpy as np
+
 from contracts import Result
+
+
+def _valid_number(value):
+    """Accept finite real numeric scalars, excluding booleans."""
+    if isinstance(value, (bool, np.bool_)):
+        return False
+
+    if not isinstance(value, (int, float, np.integer, np.floating)):
+        return False
+
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return False
 
 
 def decide(score, threshold, spoof, model):
@@ -29,7 +45,6 @@ def decide(score, threshold, spoof, model):
     if not isinstance(model, str) or not model.strip():
         raise ValueError("Missing model version")
 
-    # Suspected spoof takes priority over score comparison.
     if spoof == "suspect":
         return Result(
             status="suspected_spoof",
@@ -38,7 +53,6 @@ def decide(score, threshold, spoof, model):
             model=model
         )
 
-    # Unknown or invalid spoof screening cannot approve access.
     if spoof != "clear":
         return Result(
             status="unverified",
@@ -47,11 +61,9 @@ def decide(score, threshold, spoof, model):
             model=model
         )
 
-    # Validate the similarity score.
     valid_score = (
-        type(score) in (int, float)
-        and math.isfinite(score)
-        and -1 <= score <= 1
+        _valid_number(score)
+        and -1 <= float(score) <= 1
     )
 
     if not valid_score:
@@ -62,11 +74,9 @@ def decide(score, threshold, spoof, model):
             model=model
         )
 
-    # Validate the calibrated threshold.
     valid_threshold = (
-        type(threshold) in (int, float)
-        and math.isfinite(threshold)
-        and -1 <= threshold <= 1
+        _valid_number(threshold)
+        and -1 <= float(threshold) <= 1
     )
 
     if not valid_threshold:
@@ -77,15 +87,15 @@ def decide(score, threshold, spoof, model):
             model=model
         )
 
-    # Both checks are valid: compare against calibration threshold.
-    if score >= threshold:
-        status = "match"
-    else:
-        status = "no_match"
+    # Convert NumPy scalar values to native Python floats.
+    score = float(score)
+    threshold = float(threshold)
+
+    status = "match" if score >= threshold else "no_match"
 
     return Result(
         status=status,
-        score=float(score),
+        score=score,
         spoof="clear",
         model=model
     )

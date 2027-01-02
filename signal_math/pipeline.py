@@ -11,17 +11,61 @@ TARGET_RATE = 16000
 MAX_DURATION_SECONDS = 5.0
 MIN_SPEECH_SECONDS = 3.0
 
+_FRAME_SIZE = 400
+_HOP_SIZE = 160
+_DMD_BLOCK_SIZE = 8
+_DMD_MAX_RANK = 16
+
+
+def _validate_variable_audio(x):
+    """Reject silent and effectively constant audio."""
+    peak = float(np.max(np.abs(x)))
+
+    if peak < 1e-8:
+        raise ValueError("PCM audio is silent")
+
+    if float(np.std(x)) < max(peak * 1e-5, 1e-8):
+        raise ValueError("PCM audio is constant or has insufficient variation")
+
+
+def _active_duration(x):
+    """Estimate active audio duration using short-time RMS.
+
+    This is an energy-based activity check, not a speech recognizer.
+    """
+    frame_size = _FRAME_SIZE
+    hop_size = _HOP_SIZE
+
+    if x.size < frame_size:
+        return 0.0
+
+    frames = np.lib.stride_tricks.sliding_window_view(
+        x, frame_size
+    )[::hop_size]
+
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    peak_rms = float(np.max(rms))
+
+    if peak_rms < 1e-8:
+        return 0.0
+
+    threshold = max(peak_rms * 0.05, 1e-7)
+    active_frames = rms >= threshold
+
+    # Count active frame coverage, avoiding double-counting overlaps.
+    active_samples = int(np.count_nonzero(active_frames)) * hop_size
+    return min(active_samples, x.size) / TARGET_RATE
+
 
 def prepare(pcm, rate):
-    """Prepare decoded mono PCM audio as finite float32 samples at 16 kHz.
+    """Prepare decoded mono PCM as finite float32 samples at 16 kHz.
 
-    Reject invalid, non-finite, silent and insufficient audio.
-    Remove low-energy edge regions, resample to 16 kHz and normalize.
+    Reject invalid, non-finite, silent, constant and insufficiently
+    active audio. Remove low-energy edge regions, resample and normalize.
 
-    At least 3 seconds of usable audio are required.
+    At least 3 seconds of estimated active audio are required.
     The analysis window is limited to 5 seconds.
     """
-
     if isinstance(rate, (bool, np.bool_)):
         raise ValueError("Sample rate must be a positive integer")
 
@@ -42,12 +86,8 @@ def prepare(pcm, rate):
     if not np.all(np.isfinite(x)):
         raise ValueError("PCM contains non-finite samples")
 
-    peak = float(np.max(np.abs(x)))
+    _validate_variable_audio(x)
 
-    if peak < 1e-8:
-        raise ValueError("PCM audio is silent")
-
-    # Anti-aliased rational polyphase resampling.
     divisor = math.gcd(int(rate), TARGET_RATE)
     up = TARGET_RATE // divisor
     down = int(rate) // divisor
@@ -58,42 +98,28 @@ def prepare(pcm, rate):
     if not np.all(np.isfinite(x)):
         raise ValueError("Resampling produced invalid samples")
 
-    # Remove low-energy edge regions.
+    _validate_variable_audio(x)
+
     peak = float(np.max(np.abs(x)))
-
-    if peak < 1e-8:
-        raise ValueError("PCM audio is silent")
-
-    threshold = max(peak * 0.01, 1e-7)
-    active = np.flatnonzero(np.abs(x) >= threshold)
+    edge_threshold = max(peak * 0.01, 1e-7)
+    active = np.flatnonzero(np.abs(x) >= edge_threshold)
 
     if active.size == 0:
-        raise ValueError("No usable speech detected")
+        raise ValueError("No usable audio detected")
 
     x = x[active[0]:active[-1] + 1]
 
-    # Limit analysis to five seconds.
     max_samples = int(MAX_DURATION_SECONDS * TARGET_RATE)
+    x = x[:max_samples]
 
-    if x.size > max_samples:
-        x = x[:max_samples]
+    if _active_duration(x) < MIN_SPEECH_SECONDS:
+        raise ValueError("Insufficient active audio: minimum is 3 seconds")
 
-    # Require at least three seconds.
-    min_samples = int(MIN_SPEECH_SECONDS * TARGET_RATE)
-
-    if x.size < min_samples:
-        raise ValueError(
-            "Insufficient usable audio: minimum is 3 seconds"
-        )
-
-    # Peak normalization with headroom.
     peak = float(np.max(np.abs(x)))
-
     if peak < 1e-8:
         raise ValueError("PCM audio is silent")
 
-    x = (x / peak) * 0.95
-    x = np.asarray(x, dtype=np.float32)
+    x = np.asarray((x / peak) * 0.95, dtype=np.float32)
 
     if not np.all(np.isfinite(x)):
         raise ValueError("Prepared audio contains invalid samples")
@@ -101,9 +127,8 @@ def prepare(pcm, rate):
     return x
 
 
-def _frame_signal(x, frame_size=400, hop_size=160):
+def _frame_signal(x, frame_size=_FRAME_SIZE, hop_size=_HOP_SIZE):
     """Split audio into overlapping frames using a Hann window."""
-
     x = np.asarray(x, dtype=np.float64)
 
     if x.ndim != 1 or not np.all(np.isfinite(x)):
@@ -114,69 +139,62 @@ def _frame_signal(x, frame_size=400, hop_size=160):
 
     frames = np.lib.stride_tricks.sliding_window_view(
         x, frame_size
-    )
+    )[::hop_size]
 
-    frames = frames[::hop_size]
-
-    window = np.hanning(frame_size)
-
-    return frames * window
+    return frames * np.hanning(frame_size)
 
 
 def _spectral_features(x):
     """Return 32 statistics from 16 logarithmic spectral bands."""
-
     frames = _frame_signal(x)
 
     spectrum = np.abs(np.fft.rfft(frames, axis=1)) ** 2
-
     frequencies = np.fft.rfftfreq(
-        400, d=1 / TARGET_RATE
+        _FRAME_SIZE, d=1 / TARGET_RATE
     )
-
     edges = np.geomspace(100, TARGET_RATE / 2, 17)
 
     energies = []
 
     for i in range(16):
-
-        mask = (
-            (frequencies >= edges[i])
-            & (frequencies < edges[i + 1])
-        )
+        if i == 15:
+            mask = (
+                (frequencies >= edges[i])
+                & (frequencies <= edges[i + 1])
+            )
+        else:
+            mask = (
+                (frequencies >= edges[i])
+                & (frequencies < edges[i + 1])
+            )
 
         if not np.any(mask):
             band_energy = np.zeros(len(frames))
         else:
-            band_energy = np.mean(
-                spectrum[:, mask], axis=1
-            )
+            band_energy = np.mean(spectrum[:, mask], axis=1)
 
         energies.append(np.log1p(band_energy))
 
-    energies = np.asarray(
-        energies, dtype=np.float64
-    ).T
+    energies = np.asarray(energies, dtype=np.float64).T
 
-    means = np.mean(energies, axis=0)
-    stds = np.std(energies, axis=0)
-
-    return np.concatenate((means, stds))
+    return np.concatenate((
+        np.mean(energies, axis=0),
+        np.std(energies, axis=0)
+    ))
 
 
 def _dmd_features(x):
     """Extract 32 deterministic real-valued DMD eigenvalue features."""
-
     frames = _frame_signal(x)
-
     frame_data = frames.T
 
-    # Stack eight consecutive frames.
-    block_size = 8
+    block_size = _DMD_BLOCK_SIZE
+    frame_count = frame_data.shape[1]
 
-    columns = frame_data.shape[1] - block_size
+    # A block Hankel matrix with block_size rows of frame snapshots.
+    columns = frame_count - block_size + 1
 
-    if columns < 2:
+    if columns < 3:
         raise ValueError("Insufficient frames for DMD")
 
     hankel = np.vstack([
@@ -184,7 +202,6 @@ def _dmd_features(x):
         for i in range(block_size)
     ])
 
-    # Adjacent snapshot matrices.
     X = hankel[:, :-1]
     Y = hankel[:, 1:]
 
@@ -203,17 +220,21 @@ def _dmd_features(x):
     if not np.all(np.isfinite(singular_values)):
         raise ValueError("Invalid DMD singular values")
 
-    largest = singular_values[0]
+    largest = float(singular_values[0])
 
-    if largest <= 1e-12:
+    if largest <= 0:
         return result
 
-    # Discard numerically insignificant singular values.
-    tolerance = max(largest * 1e-8, 1e-12)
+    # Standard scale-aware numerical rank tolerance.
+    tolerance = (
+        max(X.shape)
+        * np.finfo(singular_values.dtype).eps
+        * largest
+    )
 
     rank = min(
-        int(np.sum(singular_values > tolerance)),
-        16
+        int(np.count_nonzero(singular_values > tolerance)),
+        _DMD_MAX_RANK
     )
 
     if rank == 0:
@@ -223,7 +244,6 @@ def _dmd_features(x):
     Sr = singular_values[:rank]
     Vr = Vh[:rank, :].conj().T
 
-    # Reduced-order DMD operator.
     Atilde = (
         Ur.conj().T
         @ Y
@@ -241,20 +261,17 @@ def _dmd_features(x):
     if not np.all(np.isfinite(eigenvalues)):
         raise ValueError("DMD produced non-finite eigenvalues")
 
-    # Deterministic ordering:
-    # descending magnitude, followed by phase.
+    # Stable tie-breaking: magnitude, phase, real, then imaginary.
     order = np.lexsort((
+        eigenvalues.imag,
+        eigenvalues.real,
         np.angle(eigenvalues),
         -np.abs(eigenvalues)
     ))
 
-    eigenvalues = eigenvalues[order][:16]
-
+    eigenvalues = eigenvalues[order][:_DMD_MAX_RANK]
     count = len(eigenvalues)
 
-    # First 16: real components.
-    # Next 16: imaginary components.
-    # Missing modes remain zero-padded.
     result[:count] = eigenvalues.real
     result[16:16 + count] = eigenvalues.imag
 
@@ -263,13 +280,10 @@ def _dmd_features(x):
 
 def features(x):
     """Return exactly 64 finite float32 features from prepared 16 kHz audio."""
-
     try:
         x = np.asarray(x, dtype=np.float64)
     except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(
-            "Audio must contain numeric samples"
-        ) from exc
+        raise ValueError("Audio must contain numeric samples") from exc
 
     if x.ndim != 1:
         raise ValueError("Expected mono audio")
@@ -280,27 +294,20 @@ def features(x):
     if not np.all(np.isfinite(x)):
         raise ValueError("Audio contains non-finite values")
 
-    if np.max(np.abs(x)) < 1e-8:
-        raise ValueError("Audio is silent")
+    _validate_variable_audio(x)
 
-    # 32 spectral features.
     spectral = _spectral_features(x)
-
-    # 32 DMD features.
     dmd = _dmd_features(x)
 
-    result = np.concatenate((spectral, dmd))
-
-    result = np.asarray(result, dtype=np.float32)
+    result = np.asarray(
+        np.concatenate((spectral, dmd)),
+        dtype=np.float32
+    )
 
     if result.shape != (64,):
-        raise ValueError(
-            "Feature extraction did not return 64 values"
-        )
+        raise ValueError("Feature extraction did not return 64 values")
 
     if not np.all(np.isfinite(result)):
-        raise ValueError(
-            "Feature extraction produced non-finite values"
-        )
+        raise ValueError("Feature extraction produced non-finite values")
 
     return result
