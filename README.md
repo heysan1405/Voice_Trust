@@ -4,7 +4,14 @@ S4Math research prototype. We will compare ECAPA-TDNN speaker verification with 
 
 ## First run
 
-Use Python 3.11. From the repository root run `python -m unittest discover -s tests -v`. No external packages are required for this initial check. The tests exercise the result format with fabricated values. Speech analysis, model weights, account management and calling are future work.
+Use Python 3.11. From the repository root, install the signal-processing dependencies and run the test suite:
+
+```bash
+python -m pip install -r signal_math/requirements.txt
+python -m unittest discover -s tests -v
+```
+
+The requirements file installs NumPy and SciPy, which are used by the signal-processing pipeline and evaluation utilities. The tests exercise the repository's current contracts and signal-math functionality. Speech-model weights, account management and calling are separate project work.
 
 | Owner | First branch | Deliverable |
 |---|---|---|
