@@ -63,6 +63,37 @@ class TestEvaluation(unittest.TestCase):
         self.assertAlmostEqual(eer, 0.25)
         self.assertEqual(threshold, 0.7)
 
+    def test_identical_scores_do_not_select_lower_boundary(self):
+        for score in (0.4, -1.0):
+            genuine = [score] * 4
+            impostor = [score] * 4
+
+            eer, threshold = equal_error_rate(genuine, impostor)
+
+            self.assertEqual(eer, 0.5)
+            self.assertGreater(threshold, -1.0)
+            self.assertEqual(
+                calibrate_threshold(genuine, impostor), threshold
+            )
+
+    def test_identical_scores_target_far_calibration(self):
+        genuine = [0.4] * 4
+        impostor = [0.4] * 4
+
+        threshold = calibrate_threshold(
+            genuine, impostor, target_far=0.0
+        )
+
+        self.assertGreater(threshold, 0.4)
+        self.assertLessEqual(threshold, 1.0)
+        self.assertEqual(false_accept_rate(impostor, threshold), 0.0)
+
+    def test_identical_maximum_scores_cannot_meet_zero_far(self):
+        with self.assertRaises(ValueError):
+            calibrate_threshold(
+                [1.0, 1.0], [1.0, 1.0], target_far=0.0
+            )
+
     def test_calibrate_threshold_for_target_far(self):
         threshold = calibrate_threshold(
             self.genuine,
