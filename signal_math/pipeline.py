@@ -1,4 +1,3 @@
-
 """Audio preparation and feature extraction for VoiceTrust."""
 
 import math
@@ -32,6 +31,8 @@ def _active_duration(x):
     """Estimate active audio duration using short-time RMS.
 
     This is an energy-based activity check, not a speech recognizer.
+    Overlapping frame coverage is merged, and a final frame is anchored
+    at the end of the signal so continuous audio is not under-counted.
     """
     frame_size = _FRAME_SIZE
     hop_size = _HOP_SIZE
@@ -39,9 +40,16 @@ def _active_duration(x):
     if x.size < frame_size:
         return 0.0
 
-    frames = np.lib.stride_tricks.sliding_window_view(
+    last_start = x.size - frame_size
+    starts = np.arange(0, last_start + 1, hop_size, dtype=np.int64)
+
+    if starts[-1] != last_start:
+        starts = np.append(starts, last_start)
+
+    windows = np.lib.stride_tricks.sliding_window_view(
         x, frame_size
-    )[::hop_size]
+    )
+    frames = windows[starts]
 
     rms = np.sqrt(np.mean(frames * frames, axis=1))
     peak_rms = float(np.max(rms))
@@ -50,11 +58,28 @@ def _active_duration(x):
         return 0.0
 
     threshold = max(peak_rms * 0.05, 1e-7)
-    active_frames = rms >= threshold
+    active_starts = starts[rms >= threshold]
 
-    # Count active frame coverage, avoiding double-counting overlaps.
-    active_samples = int(np.count_nonzero(active_frames)) * hop_size
-    return min(active_samples, x.size) / TARGET_RATE
+    if active_starts.size == 0:
+        return 0.0
+
+    covered_samples = 0
+    current_start = int(active_starts[0])
+    current_end = current_start + frame_size
+
+    for start_value in active_starts[1:]:
+        start = int(start_value)
+        end = start + frame_size
+
+        if start <= current_end:
+            current_end = max(current_end, end)
+        else:
+            covered_samples += current_end - current_start
+            current_start = start
+            current_end = end
+
+    covered_samples += current_end - current_start
+    return min(covered_samples, x.size) / TARGET_RATE
 
 
 def prepare(pcm, rate):
@@ -100,6 +125,15 @@ def prepare(pcm, rate):
 
     _validate_variable_audio(x)
 
+    # Truncate before checking activity so the estimate matches the
+    # exact analysis window that will be returned to the caller.
+    max_samples = int(MAX_DURATION_SECONDS * TARGET_RATE)
+    x = x[:max_samples]
+    _validate_variable_audio(x)
+
+    if _active_duration(x) < MIN_SPEECH_SECONDS:
+        raise ValueError("Insufficient active audio: minimum is 3 seconds")
+
     peak = float(np.max(np.abs(x)))
     edge_threshold = max(peak * 0.01, 1e-7)
     active = np.flatnonzero(np.abs(x) >= edge_threshold)
@@ -109,20 +143,15 @@ def prepare(pcm, rate):
 
     x = x[active[0]:active[-1] + 1]
 
-    max_samples = int(MAX_DURATION_SECONDS * TARGET_RATE)
-    x = x[:max_samples]
-
-    if _active_duration(x) < MIN_SPEECH_SECONDS:
-        raise ValueError("Insufficient active audio: minimum is 3 seconds")
+    # Trimming can leave a constant or otherwise unusable segment even
+    # when the original recording varied, so validate the final slice.
+    _validate_variable_audio(x)
 
     peak = float(np.max(np.abs(x)))
-    if peak < 1e-8:
-        raise ValueError("PCM audio is silent")
-
     x = np.asarray((x / peak) * 0.95, dtype=np.float32)
 
     if not np.all(np.isfinite(x)):
-        raise ValueError("Prepared audio contains invalid samples")
+        raise ValueError("Prepared audio contains non-finite samples")
 
     return x
 
@@ -225,9 +254,12 @@ def _dmd_features(x):
     if largest <= 0:
         return result
 
-    # Standard scale-aware numerical rank tolerance.
+    # The standard dimension-scaled tolerance can sit directly on
+    # round-off singular values for phase-aligned periodic signals.
+    # A modest safety factor makes numerical rank stable across phases.
     tolerance = (
-        max(X.shape)
+        10.0
+        * max(X.shape)
         * np.finfo(singular_values.dtype).eps
         * largest
     )
@@ -261,12 +293,14 @@ def _dmd_features(x):
     if not np.all(np.isfinite(eigenvalues)):
         raise ValueError("DMD produced non-finite eigenvalues")
 
-    # Stable tie-breaking: magnitude, phase, real, then imaginary.
+    # Quantize magnitude only for tie-breaking: conjugate eigenvalues
+    # can differ by a few floating-point ulps across signal phases.
+    magnitude_key = np.round(np.abs(eigenvalues), decimals=12)
     order = np.lexsort((
         eigenvalues.imag,
         eigenvalues.real,
         np.angle(eigenvalues),
-        -np.abs(eigenvalues)
+        -magnitude_key
     ))
 
     eigenvalues = eigenvalues[order][:_DMD_MAX_RANK]
