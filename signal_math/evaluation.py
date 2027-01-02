@@ -74,9 +74,19 @@ def equal_error_rate(genuine_scores, impostor_scores):
     EER is approximated by finding the valid threshold where the absolute
     difference between FAR and FRR is smallest. The returned EER is the
     average of FAR and FRR at that threshold.
+
+    Identical genuine and impostor score arrays have no separating
+    threshold. Their discrete EER is 0.5; use their median score as a
+    neutral threshold rather than selecting the -1 search boundary.
     """
     genuine = _validate_scores(genuine_scores, "Genuine scores")
     impostor = _validate_scores(impostor_scores, "Impostor scores")
+
+    if np.array_equal(genuine, impostor):
+        threshold = float(np.median(genuine))
+        if threshold == -1.0:
+            threshold = float(np.nextafter(-1.0, 1.0))
+        return 0.5, threshold
 
     thresholds = np.unique(
         np.concatenate((genuine, impostor, np.array([-1.0, 1.0])))
@@ -130,6 +140,24 @@ def calibrate_threshold(genuine_scores, impostor_scores, target_far=None):
 
     if not np.isfinite(target_far) or not 0 <= target_far <= 1:
         raise ValueError("Target FAR must be finite and between 0 and 1")
+
+    if np.array_equal(genuine, impostor):
+        if target_far == 1.0:
+            threshold = float(np.median(genuine))
+            if threshold == -1.0:
+                threshold = float(np.nextafter(-1.0, 1.0))
+            return threshold
+
+        threshold = float(np.nextafter(np.max(impostor), np.inf))
+        if threshold <= 1.0:
+            far = float(np.mean(impostor >= threshold))
+            if far <= target_far:
+                return threshold
+
+        raise ValueError(
+            "The requested target FAR cannot be achieved with a threshold "
+            "between -1 and 1"
+        )
 
     thresholds = np.unique(
         np.concatenate((genuine, impostor, np.array([-1.0, 1.0])))
